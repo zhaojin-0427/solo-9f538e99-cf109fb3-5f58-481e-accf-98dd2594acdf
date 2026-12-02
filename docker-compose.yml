@@ -1,0 +1,13 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      EMB_DB_PATH: /data/embroidery.db
+    volumes:
+      - emb-data:/data   # SQLite 持久化：重启后针位、批次、作废标记不丢
+    restart: unless-stopped
+
+volumes:
+  emb-data:
