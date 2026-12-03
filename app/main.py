@@ -6,6 +6,7 @@ confirmed_pos 表示"已确认绣好的最后一针"，起绣前为 0，续绣�
 from __future__ import annotations
 
 import os
+import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from typing import Any
@@ -66,14 +67,31 @@ def _segment_ranges(segments: list[dict]) -> list[dict]:
     return out
 
 
-def _breakdown(ranged: list[dict], start: int, end: int) -> list[dict]:
-    """批次区间 [start, end] 跨色段的分解。"""
-    parts = []
-    for s in ranged:
-        lo, hi = max(start, s["from"]), min(end, s["to"])
+def _breakdown_for_batch(conn, frame_id: int, start: int, end: int) -> list[dict]:
+    """直接按缝制顺序流式计算批次 [start, end] 的色段分解。
+
+    关键：从 seq=1 累计针位，一旦累计到批末 ``end`` 即停止，**不读取批末之后
+    的色段**。因此取明细的工作量只与“批末之前（含覆盖批末的那一段）的色段
+    数”成正比，不随批末之后的色段数增长——色段再密集、框尾再长也不影响
+    领针/重发的明细开销。查询走 ``UNIQUE(frame_id, seq)`` 自动索引有序扫描。
+    """
+    cur = conn.execute(
+        "SELECT color, stitch_count FROM segments"
+        " WHERE frame_id = ? ORDER BY seq",
+        (frame_id,))
+    parts: list[dict] = []
+    pos = 0  # 已累计的针数（即当前色段之前的针号总数）
+    for row in cur:
+        seg_from = pos + 1
+        seg_to = pos + row["stitch_count"]
+        lo = max(start, seg_from)
+        hi = min(end, seg_to)
         if lo <= hi:
-            parts.append({"color": s["color"], "from": lo, "to": hi,
+            parts.append({"color": row["color"], "from": lo, "to": hi,
                           "stitches": hi - lo + 1})
+        pos = seg_to
+        if pos >= end:
+            break
     return parts
 
 
@@ -116,8 +134,8 @@ def _batch_view(conn, row, *, with_breakdown: bool = True) -> dict:
         "verified_at": row["verified_at"],
     }
     if with_breakdown:
-        ranged = _segment_ranges(_load_segments(conn, row["frame_id"]))
-        view["color_segments"] = _breakdown(ranged, row["start_stitch"], row["end_stitch"])
+        view["color_segments"] = _breakdown_for_batch(
+            conn, row["frame_id"], row["start_stitch"], row["end_stitch"])
     return view
 
 
@@ -130,6 +148,22 @@ def _pending_ranges(conn, frame_id: int) -> list[dict]:
              "from": r["start_stitch"],
              "to": r["end_stitch"],
              "voided_at": r["voided_at"]} for r in rows]
+
+
+def _check_replay(dup: Any, frame_id: int, body: ClaimRequest) -> None:
+    """同请求号重发的统一判定：先核对原参数，再按判定时的批次状态决定。
+
+    参数不一致 → 409；原批已作废（voided）或已核针（verified）→ 一律 409；
+    active / completed 的原批允许重发并返回原批。
+    """
+    if (dup["frame_id"] != frame_id
+            or dup["max_stitches"] != body.max_stitches
+            or dup["machine_id"] != body.machine_id):
+        raise _err(409, "请求号已被参数不同的领针请求占用",
+                   request_id=body.request_id)
+    if dup["status"] in ("voided", "verified"):
+        raise _err(409, "该批已因断线作废，领针重发被拒绝",
+                   batch_id=dup["id"], status=dup["status"])
 
 
 # ---------- 应用工厂 ----------
@@ -237,29 +271,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     # ----- 领针 -----
 
-    @app.post("/frames/{frame_id}/batches", status_code=201, tags=["领针"])
-    def claim_batch(frame_id: int, body: ClaimRequest, response: Response):
-        """机台报针数上限和请求号，领取下一批连续针迹（可跨色段）。
+    def _claim_in_transaction(path: str, frame_id: int,
+                              body: ClaimRequest) -> tuple[str, int]:
+        """领针的判定与入账，全部在一个 BEGIN IMMEDIATE 短事务内完成。
 
-        - 同一请求号重发返回原批；但原批已因断线作废（含已核针）时拒绝。
-        - 同一绣框须等当前批完工或核针后才发下一批。
+        返回 ``(kind, batch_id)``：``"replay"`` 表示同请求号在锁内已存在
+        （并发首送的竞争方已入账），``"new"`` 表示本请求新插入的批。
+        针位与余针一律取**入账时**事务内读到的 ``frames.confirmed_pos`` 与
+        色段总针数，因此同框并发的领针/完工/追加色段被写锁串行化后，发出的
+        [start, end] 与随后按实发针号生成的明细严格对应。
         """
         with transaction(path) as conn:
-            # 幂等：请求号已存在 → 返回原批或拒绝
+            # 锁内二次幂等判定：覆盖“只读快路径之后、本事务之前”并发入账的同号请求
             dup = conn.execute(
                 "SELECT * FROM batches WHERE request_id=?",
                 (body.request_id,)).fetchone()
             if dup is not None:
-                if (dup["frame_id"] != frame_id
-                        or dup["max_stitches"] != body.max_stitches
-                        or dup["machine_id"] != body.machine_id):
-                    raise _err(409, "请求号已被参数不同的领针请求占用",
-                               request_id=body.request_id)
-                if dup["status"] in ("voided", "verified"):
-                    raise _err(409, "该批已因断线作废，领针重发被拒绝",
-                               batch_id=dup["id"], status=dup["status"])
-                response.status_code = 200  # 原请求重发，返回原批
-                return _batch_view(conn, dup)
+                _check_replay(dup, frame_id, body)
+                return "replay", dup["id"]
 
             frame = _get_frame(conn, frame_id)
             pending = _pending_ranges(conn, frame_id)
@@ -283,15 +312,53 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
             start = confirmed + 1
             end = min(confirmed + body.max_stitches, total)
-            cur = conn.execute(
-                "INSERT INTO batches(frame_id, request_id, machine_id,"
-                " max_stitches, start_stitch, end_stitch, status, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
-                (frame_id, body.request_id, body.machine_id, body.max_stitches,
-                 start, end, _now()))
-            row = conn.execute("SELECT * FROM batches WHERE id=?",
-                               (cur.lastrowid,)).fetchone()
-            return _batch_view(conn, row)
+            try:
+                cur = conn.execute(
+                    "INSERT INTO batches(frame_id, request_id, machine_id,"
+                    " max_stitches, start_stitch, end_stitch, status, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
+                    (frame_id, body.request_id, body.machine_id, body.max_stitches,
+                     start, end, _now()))
+            except sqlite3.IntegrityError:
+                # 部分唯一索引 / request_id 唯一索引兜底：并发竞争下不应冒泡成 500。
+                raise _err(409, "领针并发冲突：同框已有在绣或待核批，或请求号已入账，"
+                                "请按当前批次状态重试",
+                           request_id=body.request_id) from None
+            return "new", cur.lastrowid
+
+    @app.post("/frames/{frame_id}/batches", status_code=201, tags=["领针"])
+    def claim_batch(frame_id: int, body: ClaimRequest, response: Response):
+        """机台报针数上限和请求号，领取下一批连续针迹（可跨色段）。
+
+        - 同一请求号重发返回原批（HTTP 200）；但原批已因断线作废（含已核针）时拒绝。
+        - 同一绣框须等当前批完工或核针后才发下一批；被拒的请求号未入账，之后可再用。
+        - 明细分解只扫描到批末为止的色段，且在写事务提交后生成，集中重发时长明细
+          不会拖住其他绣框的完工/断线回报。
+        """
+        # 1) 只读幂等快路径：重发不申请写锁，WAL 下与其他框的写回报互不阻塞。
+        with closing(connect(path)) as ro:
+            dup = ro.execute(
+                "SELECT * FROM batches WHERE request_id=?",
+                (body.request_id,)).fetchone()
+            if dup is not None:
+                _check_replay(dup, frame_id, body)
+                response.status_code = 200  # 原请求重发，返回原批
+                return _batch_view(ro, dup)
+
+        # 2) 新批（或锁内发现的并发同号批）：短事务完成判定与入账。
+        try:
+            kind, batch_id = _claim_in_transaction(path, frame_id, body)
+        except sqlite3.OperationalError as exc:  # 极端忙等超时等
+            raise _err(503, "数据库繁忙，请稍后重试领针",
+                       request_id=body.request_id) from exc
+
+        # 3) 事务已提交、写锁已释放；在只读连接上按实发针号生成明细，
+        #    即使明细很长也不会阻塞别框的完工/报断线。
+        with closing(connect(path)) as ro:
+            row = _get_batch(ro, batch_id)
+            if kind == "replay":
+                response.status_code = 200
+            return _batch_view(ro, row)
 
     # ----- 完工 / 断线 / 核针 -----
 

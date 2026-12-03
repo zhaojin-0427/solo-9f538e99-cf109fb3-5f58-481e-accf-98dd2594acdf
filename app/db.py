@@ -50,9 +50,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_batches_voided_per_frame
 def connect(db_path: str) -> sqlite3.Connection:
     if db_path != ":memory:":
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    # timeout 即 SQLite busy timeout（毫秒级内部换算）：写锁竞争时等待而不是
+    # 立刻抛 "database is locked"。领针临界区已尽量缩短（明细在事务外生成），
+    # 30s 足以覆盖集中重发下的串行排队。
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
